@@ -139,7 +139,7 @@ async function onStartMinimized(enable: boolean) {
       </p>
       <div class="flex items-center gap-3 mt-2">
         <p class="text-xs" :class="valid ? 'text-muted' : 'text-danger'">
-          {{ valid ? '修改后自动保存，重启应用生效' : '本机名不能为空，端口需为 1–65535' }}
+          {{ valid ? '修改后自动保存（本机名即时生效，端口修改重启后生效）' : '本机名不能为空，端口需为 1–65535' }}
         </p>
         <span v-if="saved" class="text-xs text-success shrink-0">已自动保存</span>
       </div>

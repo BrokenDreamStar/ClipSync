@@ -26,10 +26,12 @@ export interface HistoryView {
 }
 
 /**
- * PeerView 是前端展示用的对端信息。
+ * PeerView 是前端展示用的对端信息（含按唯一 DeviceID 计算的实时在线与鉴权状态）。
  */
 export interface PeerView {
     "id": string;
     "name": string;
     "addr": string;
+    "online": boolean;
+    "auth_failed": boolean;
 }

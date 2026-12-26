@@ -19,10 +19,11 @@ import (
 // 并携带一份「本机与该对端之间独享」的 Secret：双方拨号同步时凭它完成鉴权，
 // 不再需要全局共享 token。
 type Peer struct {
-	ID     string `json:"id"`     // 对端 device_id（唯一身份）
-	Name   string `json:"name"`   // 对端显示名
-	Addr   string `json:"addr"`   // 最近一次已知 host:port，IP 变化后自动刷新
-	Secret string `json:"secret"` // 与对端之间的共享密钥（配对时交换/生成）
+	ID         string `json:"id"`                    // 对端 device_id（唯一身份）
+	Name       string `json:"name"`                  // 对端显示名
+	Addr       string `json:"addr"`                  // 最近一次已知 host:port，IP 变化后自动刷新
+	Secret     string `json:"secret"`                // 与对端之间的共享密钥（配对时交换/生成）
+	AuthFailed bool   `json:"auth_failed,omitempty"` // 对端拒绝同步鉴权（如对方已单方解除配对）
 }
 
 // Config 是持久化的配置。
@@ -211,14 +212,17 @@ func (c *Config) PeerByAddr(addr string) *Peer {
 	return nil
 }
 
-// UpsertPeer 更新/新增一个对端；新增或地址变化时返回 true。
+// UpsertPeer 更新/新增一个对端；新增或字段有变化时返回 true。
 func (c *Config) UpsertPeer(p Peer) bool {
 	if p.ID == "" {
 		return false
 	}
 	for i := range c.Peers {
 		if c.Peers[i].ID == p.ID {
-			changed := c.Peers[i].Addr != p.Addr || c.Peers[i].Name != p.Name || c.Peers[i].Secret != p.Secret
+			changed := c.Peers[i].Addr != p.Addr ||
+				c.Peers[i].Name != p.Name ||
+				c.Peers[i].Secret != p.Secret ||
+				c.Peers[i].AuthFailed != p.AuthFailed
 			c.Peers[i] = p
 			return changed
 		}
@@ -229,17 +233,25 @@ func (c *Config) UpsertPeer(p Peer) bool {
 
 // RemovePeer 删除地址或 ID 匹配的对端，返回是否删除成功。
 func (c *Config) RemovePeer(addr string) bool {
-	out := c.Peers[:0]
-	found := false
+	return len(c.RemovePeerMatch(addr)) > 0
+}
+
+// RemovePeerMatch 删除 ID 或地址匹配的对端，并返回被移除的对端副本列表。
+func (c *Config) RemovePeerMatch(idOrAddr string) []Peer {
+	if idOrAddr == "" {
+		return nil
+	}
+	var removed []Peer
+	out := make([]Peer, 0, len(c.Peers))
 	for _, p := range c.Peers {
-		if p.Addr == addr || p.ID == addr {
-			found = true
+		if p.ID == idOrAddr || p.Addr == idOrAddr {
+			removed = append(removed, p)
 			continue
 		}
 		out = append(out, p)
 	}
 	c.Peers = out
-	return found
+	return removed
 }
 
 // PeerAddrs 返回所有已配对对端的地址列表（供 UI 或命令行展示）。

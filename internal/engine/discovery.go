@@ -13,15 +13,17 @@ import (
 )
 
 // Discovery 在局域网内周期性广播本机存在并监听其他 ClipSync 实例的宣告。
-// 同一链路层域内的所有 ClipSync 实例（无论身份）都会互相可见，供用户手动配对。
+// 同一链路层域内的所有 ClipSync 实例都会互相可见，供用户配对或换 IP 后自动重连。
 type Discovery struct {
 	cfg    *Config
+	infoFn func() (deviceID, name string, port int)
 	port   int
 	period time.Duration
 
-	outConn net.Conn       // UDP 广播套接字（无需关闭监听端口，listener 关即可）
-	listen  *net.UDPConn   // UDP 监听套接字
-	ownIPs  map[string]bool // 本机所有非 loopback IPv4，用于过滤自收
+	mu             sync.Mutex
+	outConn        net.Conn
+	listen         *net.UDPConn
+	lastProbeReply time.Time
 }
 
 // NewDiscovery 构造发现器；端口必须与现有 TCP 同步端口区分开。
@@ -30,55 +32,34 @@ func NewDiscovery(cfg *Config, port int) *Discovery {
 		cfg:    cfg,
 		port:   port,
 		period: 5 * time.Second,
-		ownIPs: collectOwnIPs(),
 	}
 }
 
-// collectOwnIPs 列出本机所有非 loopback IPv4 地址，用于过滤自己发出的广播包。
-func collectOwnIPs() map[string]bool {
-	out := map[string]bool{}
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return out
+func (d *Discovery) selfInfo() (deviceID, name string, port int) {
+	if d.infoFn != nil {
+		return d.infoFn()
 	}
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagUp == 0 {
-			continue
-		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			var ip net.IP
-			switch v := a.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			if ip == nil || ip.IsLoopback() {
-				continue
-			}
-			if v4 := ip.To4(); v4 != nil {
-				out[v4.String()] = true
-			}
-		}
-	}
-	return out
+	return d.cfg.DeviceID, d.cfg.Name, d.cfg.Port
 }
 
-// Announce 是 UDP 广播中携带的宣告消息。DeviceID 用于区分不同的 ClipSync 实例。
+// Announce 是 UDP 广播中携带的宣告消息。DeviceID 用于区分不同的 ClipSync 实例；
+// Probe 为 true 时表示发送方主动请求在线设备立刻应答一次宣告（用于 UI「立即扫描」毫秒级响应）。
 type Announce struct {
 	Ver      int    `json:"ver"`
 	Name     string `json:"name"`
 	Port     int    `json:"port"`
 	DeviceID string `json:"device_id"`
+	Probe    bool   `json:"probe,omitempty"`
 }
 
-// ScanNow 立即触发一次广播，便于用户在 UI 上手动刷新「发现的设备」列表。
+// ScanNow 立即发送一条带 Probe 标志的广播，令本机被看见的同时触发局域网在线设备立即回复。
 func (d *Discovery) ScanNow() {
-	d.broadcast()
+	d.broadcast(true)
+}
+
+// AnnounceNow 立即广播一次本机状态（不请求其它设备回复），用于修改本机名称等场景。
+func (d *Discovery) AnnounceNow() {
+	d.broadcast(false)
 }
 
 // Run 启动广播+监听循环；ctx 取消时退出。
@@ -91,14 +72,19 @@ func (d *Discovery) Run(ctx context.Context, onSeen func(remoteAddr *net.UDPAddr
 	if c, ok := out.(*net.UDPConn); ok {
 		_ = c.SetWriteBuffer(4096)
 	}
+	d.mu.Lock()
 	d.outConn = out
-	defer out.Close()
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.outConn = nil
+		d.mu.Unlock()
+		_ = out.Close()
+	}()
 
 	addr := &net.UDPAddr{IP: net.IPv4zero, Port: d.port}
 	lc := net.ListenConfig{Control: func(network, address string, c syscall.RawConn) error {
 		return c.Control(func(fd uintptr) {
-			// SO_REUSEADDR 允许同一台机器重启 ClipSync 时不需等 TIME_WAIT。
-			// 注意：Windows 上 syscall.SetsockoptInt 期望 Handle 而非 int。
 			_ = setSockoptReuseAddr(fd)
 		})
 	}}
@@ -119,7 +105,7 @@ func (d *Discovery) Run(ctx context.Context, onSeen func(remoteAddr *net.UDPAddr
 
 	buf := make([]byte, 1500)
 	for {
-		ln.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_ = ln.SetReadDeadline(time.Now().Add(2 * time.Second))
 		select {
 		case <-ctx.Done():
 			return nil
@@ -142,66 +128,107 @@ func (d *Discovery) Run(ctx context.Context, onSeen func(remoteAddr *net.UDPAddr
 		if err := json.Unmarshal(buf[:n], &a); err != nil {
 			continue
 		}
-		if a.Ver != 1 {
+		if a.Ver != 1 || a.DeviceID == "" {
 			continue
 		}
-		if a.DeviceID == d.cfg.DeviceID {
-			// 本机自己的宣告（可能经多网卡回环）或同一台机器的另一进程；丢弃。
-			continue
-		}
-		if d.ownIPs[from.IP.String()] {
+		selfID, _, _ := d.selfInfo()
+		// 严格按唯一 DeviceID 过滤自身广播包，不再依赖启动时静态采集的 ownIPs：
+		// 避免开机未联网、Wi-Fi 切换、DHCP 地址复用或同机虚拟机/WSL 共用 IP 时误丢合法设备包。
+		if a.DeviceID == selfID {
 			continue
 		}
 		onSeen(from, a)
+		if a.Probe && d.allowProbeReply() {
+			go d.replyProbe(from)
+		}
 	}
+}
+
+func (d *Discovery) allowProbeReply() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if time.Since(d.lastProbeReply) < 800*time.Millisecond {
+		return false
+	}
+	d.lastProbeReply = time.Now()
+	return true
+}
+
+func (d *Discovery) replyProbe(target *net.UDPAddr) {
+	payload, ok := d.marshalAnnounce(false)
+	if !ok {
+		return
+	}
+	// 先向探测发起方单播回复（穿透性最好、延迟最低），再补一次子网广播让同网段节点同步刷新。
+	if target != nil && target.IP != nil {
+		conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: target.IP, Port: d.port})
+		if err == nil {
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+			_, _ = conn.Write(payload)
+			_ = conn.Close()
+		}
+	}
+	d.broadcastPayload(payload)
 }
 
 func (d *Discovery) broadcastLoop(ctx context.Context) {
 	t := time.NewTicker(d.period)
 	defer t.Stop()
-	// 立即广播一次，让对方更快看到我们。
-	d.broadcast()
+	// 启动立即探测一次，既宣告自身上线，也让在线对端立刻回包而无需等满一个周期。
+	d.broadcast(true)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			d.broadcast()
+			d.broadcast(false)
 		}
 	}
 }
 
-func (d *Discovery) broadcast() {
+func (d *Discovery) marshalAnnounce(probe bool) ([]byte, bool) {
+	selfID, name, port := d.selfInfo()
+	if selfID == "" || port <= 0 {
+		return nil, false
+	}
 	payload, err := json.Marshal(&Announce{
 		Ver:      1,
-		Name:     d.cfg.Name,
-		Port:     d.cfg.Port,
-		DeviceID: d.cfg.DeviceID,
+		Name:     name,
+		Port:     port,
+		DeviceID: selfID,
+		Probe:    probe,
 	})
 	if err != nil {
+		return nil, false
+	}
+	return payload, true
+}
+
+func (d *Discovery) broadcast(probe bool) {
+	payload, ok := d.marshalAnnounce(probe)
+	if !ok {
 		return
 	}
-	// 主路径：逐网卡向每个接口的子网定向广播地址发送。
-	// 相比只发 255.255.255.255（受限全局广播），子网定向广播会绑定到具体网卡，
-	// 内核把包交给指定网卡发出，避免多网卡 / VPN(utun) 环境下全局广播被默认路由
-	// 截走到错误出口，导致同网段却互扫不到。
+	d.broadcastPayload(payload)
+}
+
+func (d *Discovery) broadcastPayload(payload []byte) {
 	for _, t := range d.broadcastTargets() {
 		d.sendTo(t.local, t.bcast, payload)
 	}
-	// 兜底：受限全局广播。某些环境（单网卡且路由正常）仍依赖它。
-	if d.outConn == nil {
+	d.mu.Lock()
+	out := d.outConn
+	d.mu.Unlock()
+	if out == nil {
 		return
 	}
-	_ = d.outConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	_, _ = d.outConn.Write(payload)
+	_ = out.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_, _ = out.Write(payload)
 }
 
 // bcastTarget 记录一块网卡的本地 IPv4 与其子网定向广播地址。
 type bcastTarget struct{ local, bcast net.IP }
 
-// broadcastTargets 枚举所有 UP、非回环、带广播能力的 IPv4 网卡，
-// 返回每块网卡的 (本机地址, 子网广播地址) 对。
-// 点对点网卡（如 utun/WireGuard，没有广播地址）与 /32 单播地址会被跳过。
 func (d *Discovery) broadcastTargets() []bcastTarget {
 	var out []bcastTarget
 	ifaces, err := net.Interfaces()
@@ -232,7 +259,6 @@ func (d *Discovery) broadcastTargets() []bcastTarget {
 			if len(mask) != 4 {
 				continue
 			}
-			// 掩码全 1（/32）没有广播地址，跳过。
 			if mask[0] == 0xff && mask[1] == 0xff && mask[2] == 0xff && mask[3] == 0xff {
 				continue
 			}
@@ -246,7 +272,6 @@ func (d *Discovery) broadcastTargets() []bcastTarget {
 	return out
 }
 
-// sendTo 以 local 为源地址，向 dst:port 发送一条 UDP 广播报文。
 func (d *Discovery) sendTo(local, dst net.IP, payload []byte) {
 	if local == nil || dst == nil {
 		return
@@ -261,7 +286,7 @@ func (d *Discovery) sendTo(local, dst net.IP, payload []byte) {
 }
 
 // ------------------------------------------------------------------
-// DiscoveredPeerSet：维护一份「见过的对端」快照，供 Engine 和 UI 使用。
+// DiscoveredPeerSet：维护一份「当前在线被发现的对端」快照，供 Engine 和 UI 使用。
 // ------------------------------------------------------------------
 
 // DiscoveredPeer 是 UI 上展示的一条发现记录，key 为设备唯一身份 DeviceID。
@@ -276,41 +301,34 @@ type DiscoveredPeer struct {
 type DiscoveredPeerSet struct {
 	mu    sync.Mutex
 	peers map[string]*DiscoveredPeer // key = device_id
-	seen  map[string]bool            // key = device_id+addr，抑制重复事件
 }
 
 // NewDiscoveredPeerSet 构造一个空集合。
 func NewDiscoveredPeerSet() *DiscoveredPeerSet {
 	return &DiscoveredPeerSet{
 		peers: make(map[string]*DiscoveredPeer),
-		seen:  make(map[string]bool),
 	}
 }
 
-// Upsert 记录一次发现；如果设备是新增的或地址有变化则分别返回 true。
-func (s *DiscoveredPeerSet) Upsert(id, name, addr string) (newPeer bool, newAddr bool) {
+// Upsert 记录一次发现；如果设备是新增的、名称变更或地址有变化则返回对应标志。
+func (s *DiscoveredPeerSet) Upsert(id, name, addr string) (newPeer bool, changed bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.peers[id]
-	dedupKey := id + "@" + addr
 	if !ok {
 		s.peers[id] = &DiscoveredPeer{DeviceID: id, Name: name, Addr: addr, LastSeen: time.Now()}
-		s.seen[dedupKey] = true
 		return true, true
 	}
 	p.LastSeen = time.Now()
-	if name != "" {
+	if name != "" && p.Name != name {
 		p.Name = name
+		changed = true
 	}
-	if p.Addr != addr {
+	if addr != "" && p.Addr != addr {
 		p.Addr = addr
-		s.seen[dedupKey] = true
-		newAddr = true
+		changed = true
 	}
-	if !s.seen[dedupKey] {
-		s.seen[dedupKey] = true
-	}
-	return false, newAddr
+	return false, changed
 }
 
 // Get 返回指定 deviceID 的最新记录。
@@ -322,6 +340,18 @@ func (s *DiscoveredPeerSet) Get(id string) (DiscoveredPeer, bool) {
 		return DiscoveredPeer{}, false
 	}
 	return *p, true
+}
+
+// FindByAddr 按 host:port 查找已发现记录。
+func (s *DiscoveredPeerSet) FindByAddr(addr string) (DiscoveredPeer, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.peers {
+		if p.Addr == addr {
+			return *p, true
+		}
+	}
+	return DiscoveredPeer{}, false
 }
 
 // Snapshot 返回所有已发现对端的快照，按 name 排序。
@@ -336,23 +366,28 @@ func (s *DiscoveredPeerSet) Snapshot() []DiscoveredPeer {
 	return out
 }
 
-// EvictStale 把超过 ttl 没见过的设备从集合里删除，返回被移除的 name 列表。
+// EvictStale 把超过 ttl 没见过的设备从集合里删除，返回被移除的 deviceID 列表。
 func (s *DiscoveredPeerSet) EvictStale(ttl time.Duration) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var removed []string
 	now := time.Now()
-	for name, p := range s.peers {
+	for id, p := range s.peers {
 		if now.Sub(p.LastSeen) > ttl {
-			delete(s.peers, name)
-			removed = append(removed, name)
+			delete(s.peers, id)
+			removed = append(removed, id)
 		}
 	}
 	return removed
 }
 
 func sortPeersByName(peers []DiscoveredPeer) {
-	sort.Slice(peers, func(i, j int) bool { return peers[i].Name < peers[j].Name })
+	sort.Slice(peers, func(i, j int) bool {
+		if peers[i].Name != peers[j].Name {
+			return peers[i].Name < peers[j].Name
+		}
+		return peers[i].DeviceID < peers[j].DeviceID
+	})
 }
 
 // setSockoptReuseAddr 跨平台设置 SO_REUSEADDR（具体实现见 discovery_unix.go / discovery_windows.go）。

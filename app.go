@@ -42,7 +42,14 @@ func (a *App) subscribe() {
 	a.engine.Subscribe(engine.TopicPeers, emit("engine:peers"))
 	a.engine.Subscribe(engine.TopicDiscovered, emit("engine:discovered"))
 	a.engine.Subscribe(engine.TopicConfig, emit("engine:config"))
-	a.engine.Subscribe(engine.TopicPairRequest, emit("engine:pair_request"))
+	a.engine.Subscribe(engine.TopicOutgoingPair, emit("engine:outgoing_pair"))
+	a.engine.Subscribe(engine.TopicPairRequest, func() {
+		a.wails.Event.Emit("engine:pair_request")
+		// 收到新的入站配对请求时自动唤出并聚焦主窗口，避免驻留托盘时错过确认导致超时。
+		if a.window != nil && !a.quitting && len(a.engine.GetPairRequests()) > 0 {
+			a.ShowMainWindow()
+		}
+	})
 	// 更新进度是带数据的快照（下载字节数等），与引擎的无参事件不同。
 	updater.Subscribe(func(s updater.State) {
 		a.wails.Event.Emit("updater:state", s)
@@ -69,11 +76,13 @@ type ConfigView struct {
 	Peers          []PeerView `json:"peers"`
 }
 
-// PeerView 是前端展示用的对端信息。
+// PeerView 是前端展示用的对端信息（含按唯一 DeviceID 计算的实时在线与鉴权状态）。
 type PeerView struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Addr string `json:"addr"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Addr       string `json:"addr"`
+	Online     bool   `json:"online"`
+	AuthFailed bool   `json:"auth_failed"`
 }
 
 func (a *App) GetConfig() (ConfigView, string) {
@@ -87,7 +96,7 @@ func (a *App) GetConfig() (ConfigView, string) {
 		DeviceID:       cfg.DeviceID,
 		Theme:          cfg.Theme,
 		StartMinimized: cfg.StartMinimized,
-		Peers:          peerViews(cfg),
+		Peers:          a.peerViews(),
 	}, ""
 }
 
@@ -126,17 +135,39 @@ func (a *App) SetStartMinimized(enable bool) string {
 
 // ---- 对端 ----
 
-func peerViews(cfg *engine.Config) []PeerView {
-	out := make([]PeerView, 0, len(cfg.Peers))
-	for _, p := range cfg.Peers {
-		out = append(out, PeerView{ID: p.ID, Name: p.Name, Addr: p.Addr})
+func (a *App) peerViews() []PeerView {
+	snaps := a.engine.PeersSnapshot()
+	out := make([]PeerView, 0, len(snaps))
+	for _, s := range snaps {
+		out = append(out, PeerView{
+			ID:         s.ID,
+			Name:       s.Name,
+			Addr:       s.Addr,
+			Online:     s.Online,
+			AuthFailed: s.AuthFailed,
+		})
 	}
 	return out
 }
 
+func toPeerView(p engine.Peer, online bool) PeerView {
+	return PeerView{
+		ID:         p.ID,
+		Name:       p.Name,
+		Addr:       p.Addr,
+		Online:     online,
+		AuthFailed: p.AuthFailed,
+	}
+}
+
 func (a *App) GetPeers() []PeerView {
-	out := peerViews(a.engine.Cfg())
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	out := a.peerViews()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 
@@ -146,7 +177,7 @@ func (a *App) PairWith(addr string) (PeerView, string) {
 	if err != nil {
 		return PeerView{}, err.Error()
 	}
-	return PeerView{ID: p.ID, Name: p.Name, Addr: p.Addr}, ""
+	return toPeerView(p, a.engine.IsPeerOnline(p.ID)), ""
 }
 
 // PairDiscovered 向已发现设备（按 deviceID）发起配对。
@@ -155,11 +186,22 @@ func (a *App) PairDiscovered(deviceID string) (PeerView, string) {
 	if err != nil {
 		return PeerView{}, err.Error()
 	}
-	return PeerView{ID: p.ID, Name: p.Name, Addr: p.Addr}, ""
+	return toPeerView(p, a.engine.IsPeerOnline(p.ID)), ""
 }
 
-func (a *App) RemovePeer(addr string) string {
-	return errStr(a.engine.RemovePeer(addr))
+// GetOutgoingPair 返回当前进行中的出站配对状态（含 6 位核对码）；无请求时返回 nil。
+func (a *App) GetOutgoingPair() *engine.OutgoingPair {
+	return a.engine.GetOutgoingPair()
+}
+
+// CancelPair 取消当前正在等待对方确认的出站配对请求。
+func (a *App) CancelPair() {
+	a.engine.CancelPair()
+}
+
+// RemovePeer 按对端 ID（或兼容旧地址）解除配对；若在线则同步通知对方移除。
+func (a *App) RemovePeer(idOrAddr string) string {
+	return errStr(a.engine.RemovePeer(idOrAddr))
 }
 
 func (a *App) RemovePeerByName(name string) string {

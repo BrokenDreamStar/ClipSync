@@ -12,11 +12,26 @@ export interface DiscoveredPeer {
 }
 
 /**
+ * OutgoingPair 描述本机正在发起、等待对方确认的一条出站配对请求。
+ */
+export interface OutgoingPair {
+    "device_id": string;
+    "name": string;
+    "addr": string;
+
+    /**
+     * 握手建立后派生出的 6 位核对码
+     */
+    "code": string;
+}
+
+/**
  * PairRequest 是暴露给前端的一条待确认配对请求。
  */
 export interface PairRequest {
     "device_id": string;
     "name": string;
     "addr": string;
+    "code": string;
     "time": string;
 }

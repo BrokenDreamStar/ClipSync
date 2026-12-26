@@ -1,8 +1,8 @@
-//go:build !linux
+//go:build !linux && !windows
 
 package clipboard
 
-// 非 Linux 平台只有一种实现：golang.design/x/clipboard。
+// macOS 等非 Linux / Windows 平台使用 golang.design/x/clipboard。
 func selectBackend() (backend, error) {
 	return newGoDesignBackend()
 }

@@ -6,6 +6,7 @@ import HistoryView from './components/HistoryView.vue'
 import DevicesView from './components/DevicesView.vue'
 import SettingsView from './components/SettingsView.vue'
 import AboutView from './components/AboutView.vue'
+import PairDialog from './components/PairDialog.vue'
 import ToastStack from './components/ToastStack.vue'
 import { useToast } from './composables/useToast'
 import { useTheme } from './composables/useTheme'
@@ -47,6 +48,7 @@ void initUpdate()
       </main>
     </div>
 
+    <PairDialog />
     <ToastStack :toasts="toast.toasts.value" />
   </div>
 </template>

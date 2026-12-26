@@ -33,6 +33,13 @@ export function ApplyUpdate(tag: string): $CancellablePromise<[updater$0.State, 
 }
 
 /**
+ * CancelPair 取消当前正在等待对方确认的出站配对请求。
+ */
+export function CancelPair(): $CancellablePromise<void> {
+    return $Call.ByName("main.App.CancelPair");
+}
+
+/**
  * CheckUpdate 检查 GitHub 最新 Release（结果缓存 60 秒）。
  * 检查失败（网络 / 清单问题）不以错误返回：原因放在 CheckResult.Error 里展示。
  */
@@ -82,6 +89,13 @@ export function GetHistoryData(id: string): $CancellablePromise<[string, string]
     return $Call.ByName("main.App.GetHistoryData", id);
 }
 
+/**
+ * GetOutgoingPair 返回当前进行中的出站配对状态（含 6 位核对码）；无请求时返回 nil。
+ */
+export function GetOutgoingPair(): $CancellablePromise<engine$0.OutgoingPair | null> {
+    return $Call.ByName("main.App.GetOutgoingPair");
+}
+
 export function GetPairRequests(): $CancellablePromise<engine$0.PairRequest[] | null> {
     return $Call.ByName("main.App.GetPairRequests");
 }
@@ -128,8 +142,11 @@ export function Quit(): $CancellablePromise<void> {
     return $Call.ByName("main.App.Quit");
 }
 
-export function RemovePeer(addr: string): $CancellablePromise<string> {
-    return $Call.ByName("main.App.RemovePeer", addr);
+/**
+ * RemovePeer 按对端 ID（或兼容旧地址）解除配对；若在线则同步通知对方移除。
+ */
+export function RemovePeer(idOrAddr: string): $CancellablePromise<string> {
+    return $Call.ByName("main.App.RemovePeer", idOrAddr);
 }
 
 export function RemovePeerByName(name: string): $CancellablePromise<string> {

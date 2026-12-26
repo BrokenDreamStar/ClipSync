@@ -3,5 +3,6 @@
 
 export type {
     DiscoveredPeer,
+    OutgoingPair,
     PairRequest
 } from "./models.js";

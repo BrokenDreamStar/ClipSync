@@ -36,7 +36,7 @@ const state = useAppState()
     <div class="px-6 pt-3 pb-6 flex items-center gap-2 min-w-0">
       <span
         class="w-1.5 h-1.5 rounded-full shrink-0"
-        :class="state.connected.value.length ? 'bg-success animate-pulse-soft' : 'bg-muted/60'"
+        :class="state.onlineCount.value || state.connected.value.length ? 'bg-success animate-pulse-soft' : 'bg-muted/60'"
       />
       <span class="text-[11px] leading-none text-muted truncate">{{ state.onlineLabel.value }}</span>
     </div>

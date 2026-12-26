@@ -10,7 +10,7 @@ type MockFn = (...args: any[]) => any
 const iso = (offsetMs: number) => new Date(Date.now() - offsetMs).toISOString()
 
 const peersMock = [
-  { id: 'f6e5d4c3b2a1', name: 'office-pc', addr: '192.168.1.21:9250' },
+  { id: 'f6e5d4c3b2a1', name: 'office-pc', addr: '192.168.1.21:9250', online: true, auth_failed: false },
 ]
 
 const historyMock = [
@@ -36,6 +36,8 @@ const appMocks: Record<string, MockFn> = {
   'main.App.GetPeers': () => peersMock,
   'main.App.PairWith': () => [null, '已发起配对请求，请等待对方确认'],
   'main.App.PairDiscovered': () => [peersMock[0], ''],
+  'main.App.GetOutgoingPair': () => null,
+  'main.App.CancelPair': () => undefined,
   'main.App.RespondPairRequest': () => '',
   'main.App.GetPairRequests': () => [],
   'main.App.RemovePeer': () => '',
