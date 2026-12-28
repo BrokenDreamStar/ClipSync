@@ -70,7 +70,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: 构建 Windows EXE
+    name: 构建 Windows ZIP
     runs-on: windows-latest
     steps:
       - name: 检出代码
@@ -98,18 +98,42 @@ jobs:
       - name: 构建 Windows amd64 + arm64
         run: wails3 task windows:build:all
 
-      - name: 重命名产物 (带版本号)
-        shell: bash
+      # 打包成带版本号的 ZIP（内含无版本号 ClipSync.exe，与 macOS DMG 里的 ClipSync.app 对齐）：
+      # 解压即得干净的 ClipSync.exe，后续原地更新不会残留旧版本号，且压缩后体积更小。
+      - name: 打包 Windows ZIP（内含 ClipSync.exe）
+        shell: pwsh
         run: |
-          VERSION="$(sed -n 's/^  version: "\(.*\)"$/\1/p' build/config.yml | head -n1)"
-          mv build/bin/ClipSync-amd64.exe "build/bin/ClipSync-${VERSION}-windows-amd64.exe"
-          mv build/bin/ClipSync-arm64.exe "build/bin/ClipSync-${VERSION}-windows-arm64.exe"
+          $ErrorActionPreference = 'Stop'
+          $m = Select-String -Path build/config.yml -Pattern '^\s+version:\s*"([0-9]+\.[0-9]+\.[0-9]+)"' | Select-Object -First 1
+          if (-not $m) { throw '无法从 build/config.yml 解析版本号' }
+          $version = $m.Matches[0].Groups[1].Value
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          foreach ($arch in @('amd64', 'arm64')) {
+            $stage = "build/bin/stage-windows-$arch"
+            Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Path $stage | Out-Null
+            Copy-Item "build/bin/ClipSync-$arch.exe" "$stage/ClipSync.exe"
+            $out = "build/bin/ClipSync-$version-windows-$arch.zip"
+            Remove-Item -Force $out -ErrorAction SilentlyContinue
+            Compress-Archive -Path "$stage/ClipSync.exe" -DestinationPath $out -CompressionLevel Optimal
+            Remove-Item -Recurse -Force $stage
+            # 门禁：确保 ZIP 根目录恰好包含唯一条目 ClipSync.exe（更新器按此精确校验）
+            $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $out).ProviderPath)
+            try {
+              $names = @($zip.Entries | ForEach-Object { $_.FullName })
+              if ($names.Count -ne 1 -or $names[0] -ne 'ClipSync.exe') {
+                throw "ZIP 内容异常（$out）：$($names -join ', ')"
+              }
+            } finally {
+              $zip.Dispose()
+            }
+          }
 
-      - name: 上传 EXE 产物
+      - name: 上传 ZIP 产物
         uses: actions/upload-artifact@v4
         with:
           name: ClipSync-windows
-          path: build/bin/ClipSync-*-windows-*.exe
+          path: build/bin/ClipSync-*-windows-*.zip
           if-no-files-found: error
 
   build-linux:
@@ -232,8 +256,8 @@ jobs:
             add "$1" "${hits[0]}"
           }
           collect macos-universal 'artifacts/ClipSync-macos/*.dmg'
-          collect windows-amd64  'artifacts/ClipSync-windows/*windows-amd64.exe'
-          collect windows-arm64  'artifacts/ClipSync-windows/*windows-arm64.exe'
+          collect windows-amd64  'artifacts/ClipSync-windows/*windows-amd64.zip'
+          collect windows-arm64  'artifacts/ClipSync-windows/*windows-arm64.zip'
           collect linux-amd64    'artifacts/ClipSync-linux-amd64/*.AppImage'
           collect linux-arm64    'artifacts/ClipSync-linux-arm64/*.AppImage'
           jq -n --arg t "v${VERSION}" --arg v "${VERSION}" \

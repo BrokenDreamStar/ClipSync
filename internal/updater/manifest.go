@@ -24,8 +24,8 @@ const manifestTimeout = 10 * time.Second
 // 生成脚本（release.yml 的 latest.json 步骤）与这里共用同一份命名约定。
 var knownPlatforms = map[string]string{
 	"macos-universal": ".dmg",
-	"windows-amd64":   ".exe",
-	"windows-arm64":   ".exe",
+	"windows-amd64":   ".zip",
+	"windows-arm64":   ".zip",
 	"linux-amd64":     ".AppImage",
 	"linux-arm64":     ".AppImage",
 }

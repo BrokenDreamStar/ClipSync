@@ -1,6 +1,7 @@
 package updater
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -68,8 +70,8 @@ func manifestFixture() Manifest {
 		Version: "0.0.5",
 		Assets: []Asset{
 			{Platform: "macos-universal", Name: "ClipSync-0.0.5-macos-universal.dmg", Size: 100, SHA256: sha},
-			{Platform: "windows-amd64", Name: "ClipSync-0.0.5-windows-amd64.exe", Size: 100, SHA256: sha},
-			{Platform: "windows-arm64", Name: "ClipSync-0.0.5-windows-arm64.exe", Size: 100, SHA256: sha},
+			{Platform: "windows-amd64", Name: "ClipSync-0.0.5-windows-amd64.zip", Size: 100, SHA256: sha},
+			{Platform: "windows-arm64", Name: "ClipSync-0.0.5-windows-arm64.zip", Size: 100, SHA256: sha},
 			{Platform: "linux-amd64", Name: "ClipSync-0.0.5-linux-amd64.AppImage", Size: 100, SHA256: sha},
 			{Platform: "linux-arm64", Name: "ClipSync-0.0.5-linux-arm64.AppImage", Size: 100, SHA256: sha},
 		},
@@ -86,10 +88,10 @@ func TestParseManifest(t *testing.T) {
 	if parsed.Tag != "v0.0.5" || len(parsed.Assets) != 5 {
 		t.Fatalf("解析结果不对：%+v", parsed)
 	}
-	if a := parsed.AssetFor("windows-amd64"); a == nil || a.Name != "ClipSync-0.0.5-windows-amd64.exe" {
+	if a := parsed.AssetFor("windows-amd64"); a == nil || a.Name != "ClipSync-0.0.5-windows-amd64.zip" {
 		t.Fatalf("AssetFor(windows-amd64) 结果不对")
 	}
-	if a := parsed.AssetFor("windows-arm64"); a == nil || a.Name != "ClipSync-0.0.5-windows-arm64.exe" {
+	if a := parsed.AssetFor("windows-arm64"); a == nil || a.Name != "ClipSync-0.0.5-windows-arm64.zip" {
 		t.Fatalf("AssetFor(windows-arm64) 结果不对")
 	}
 	if a := parsed.AssetFor("linux-arm64"); a == nil || a.Name != "ClipSync-0.0.5-linux-arm64.AppImage" {
@@ -154,8 +156,8 @@ func TestPlatformKeyMatchesAssetNaming(t *testing.T) {
 func TestExpectedAssetName(t *testing.T) {
 	cases := map[string]string{
 		"macos-universal": "ClipSync-0.0.5-macos-universal.dmg",
-		"windows-amd64":   "ClipSync-0.0.5-windows-amd64.exe",
-		"windows-arm64":   "ClipSync-0.0.5-windows-arm64.exe",
+		"windows-amd64":   "ClipSync-0.0.5-windows-amd64.zip",
+		"windows-arm64":   "ClipSync-0.0.5-windows-arm64.zip",
 		"linux-amd64":     "ClipSync-0.0.5-linux-amd64.AppImage",
 		"linux-arm64":     "ClipSync-0.0.5-linux-arm64.AppImage",
 	}
@@ -167,8 +169,8 @@ func TestExpectedAssetName(t *testing.T) {
 }
 
 func TestDownloadURL(t *testing.T) {
-	a := Asset{Name: "ClipSync-0.0.5-windows-amd64.exe"}
-	want := "https://github.com/BrokenDreamStar/ClipSync/releases/download/v0.0.5/ClipSync-0.0.5-windows-amd64.exe"
+	a := Asset{Name: "ClipSync-0.0.5-windows-amd64.zip"}
+	want := "https://github.com/BrokenDreamStar/ClipSync/releases/download/v0.0.5/ClipSync-0.0.5-windows-amd64.zip"
 	if got := a.DownloadURL("v0.0.5"); got != want {
 		t.Errorf("DownloadURL = %q", got)
 	}
@@ -219,8 +221,10 @@ func TestSwapInPlace(t *testing.T) {
 	if got, _ := os.ReadFile(target + ".old"); string(got) != "old" {
 		t.Fatalf("备份内容 = %q", got)
 	}
-	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o755 {
-		t.Fatalf("目标文件权限应沿用旧文件（0755），实际 %v（err=%v）", fi.Mode().Perm(), err)
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o755 {
+			t.Fatalf("目标文件权限应沿用旧文件（0755），实际 %v（err=%v）", fi.Mode().Perm(), err)
+		}
 	}
 	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
 		t.Fatal("暂存文件应已被移走")
@@ -235,6 +239,228 @@ func TestSwapInPlace(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(target); string(got) != "newer" {
 		t.Fatalf("第二轮替换失败：%q", got)
+	}
+	if _, err := os.Stat(target + ".new"); !os.IsNotExist(err) {
+		t.Fatal("替换完成后不应留下 .new 暂存文件")
+	}
+}
+
+// TestSwapInPlaceCrossDevice 回归测试：暂存文件（如 C:\Users\...\.clipsync\updates）
+// 与目标程序（如 D:\APP\ClipSync.exe）位于不同磁盘/挂载点时，跨设备 Rename 会报
+// ERROR_NOT_SAME_DEVICE / EXDEV；swapInPlace 必须自动退化为先拷贝到目标同目录再换名。
+func TestSwapInPlaceCrossDevice(t *testing.T) {
+	updatesDir := t.TempDir()
+	appDir := t.TempDir()
+
+	target := filepath.Join(appDir, "ClipSync.exe")
+	if err := os.WriteFile(target, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := append([]byte("MZ"), bytes.Repeat([]byte("clipsync-v2"), 2048)...)
+	tmp := filepath.Join(updatesDir, "ClipSync-0.1.6-windows-amd64.exe.part")
+	if err := os.WriteFile(tmp, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origRename := renameFile
+	t.Cleanup(func() { renameFile = origRename })
+	crossDeviceTriggered := false
+	renameFile = func(oldpath, newpath string) error {
+		if filepath.Dir(oldpath) != filepath.Dir(newpath) {
+			crossDeviceTriggered = true
+			return &os.LinkError{
+				Op:  "rename",
+				Old: oldpath,
+				New: newpath,
+				Err: fmt.Errorf("The system cannot move the file to a different disk drive"),
+			}
+		}
+		return os.Rename(oldpath, newpath)
+	}
+
+	if err := swapInPlace(tmp, target); err != nil {
+		t.Fatalf("跨盘 swapInPlace 应成功，实际报错：%v", err)
+	}
+	if !crossDeviceTriggered {
+		t.Fatal("测试未触发跨盘分支")
+	}
+	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("目标文件内容与新版本不一致（err=%v，len=%d）", err, len(got))
+	}
+	if got, err := os.ReadFile(target + ".old"); err != nil || string(got) != "old-binary" {
+		t.Fatalf("旧版本未正确备份到 .old（err=%v，got=%q）", err, got)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o755 {
+			t.Fatalf("跨盘拷贝后应沿用原文件权限（0755），实际 %v（err=%v）", fi.Mode().Perm(), err)
+		}
+	}
+	if _, err := os.Stat(target + ".new"); !os.IsNotExist(err) {
+		t.Fatal("替换完成后不应留下 .new 暂存文件")
+	}
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Fatal("跨盘拷贝成功后应清理 updates 目录下的原 .part 暂存文件")
+	}
+}
+
+// TestSwapInPlaceRollback 验证同目录第二步换名失败时原程序完整回滚且不遗留 .new。
+func TestSwapInPlaceRollback(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "ClipSync")
+	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(dir, "ClipSync.part")
+	if err := os.WriteFile(tmp, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origRename := renameFile
+	t.Cleanup(func() { renameFile = origRename })
+	renameFile = func(oldpath, newpath string) error {
+		if oldpath == target+".new" && newpath == target {
+			return fmt.Errorf("simulated lock on target")
+		}
+		return os.Rename(oldpath, newpath)
+	}
+
+	if err := swapInPlace(tmp, target); err == nil {
+		t.Fatal("staged → target 失败时 swapInPlace 应返回错误")
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "old" {
+		t.Fatalf("失败后应回滚原程序，实际 got=%q err=%v", got, err)
+	}
+	if _, err := os.Stat(target + ".old"); !os.IsNotExist(err) {
+		t.Fatal("回滚后不应残留 .old 备份")
+	}
+	if _, err := os.Stat(target + ".new"); !os.IsNotExist(err) {
+		t.Fatal("失败后应清理 .new 暂存文件")
+	}
+}
+
+// TestSwapInPlaceStageFailureUntouched 验证暂存阶段失败时不会动到正在运行的原程序。
+func TestSwapInPlaceStageFailureUntouched(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "ClipSync")
+	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "does-not-exist.part")
+
+	if err := swapInPlace(missing, target); err == nil {
+		t.Fatal("暂存文件缺失时应返回错误")
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "old" {
+		t.Fatalf("暂存失败不得破坏原程序，实际 got=%q err=%v", got, err)
+	}
+	if _, err := os.Stat(target + ".old"); !os.IsNotExist(err) {
+		t.Fatal("暂存失败前不应生成 .old")
+	}
+	if _, err := os.Stat(target + ".new"); !os.IsNotExist(err) {
+		t.Fatal("暂存失败不应残留 .new")
+	}
+}
+
+// TestVerifyAndExtractWindowsZip 端到端验证 Windows ZIP 更新路径：
+// 校验 ZIP 及内部 ClipSync.exe 的 MZ 魔数 → 直接解压到目标同目录 .new → swapInPlace 换名替换。
+func TestVerifyAndExtractWindowsZip(t *testing.T) {
+	updatesDir := t.TempDir()
+	appDir := t.TempDir()
+
+	target := filepath.Join(appDir, "ClipSync.exe")
+	if err := os.WriteFile(target, []byte("MZ-old-exe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exePayload := append([]byte("MZ"), bytes.Repeat([]byte("clipsync-new"), 2048)...)
+	zipPath := filepath.Join(updatesDir, "ClipSync-0.1.7-windows-amd64.zip.part")
+	writeTestZip(t, zipPath, map[string][]byte{"ClipSync.exe": exePayload})
+
+	if err := verifyWindowsZip(zipPath); err != nil {
+		t.Fatalf("合法 Windows ZIP 校验失败：%v", err)
+	}
+
+	staged := target + ".new"
+	if err := extractWindowsExe(zipPath, staged); err != nil {
+		t.Fatalf("extractWindowsExe 失败：%v", err)
+	}
+	if err := swapInPlace(staged, target); err != nil {
+		t.Fatalf("swapInPlace(staged, target) 失败：%v", err)
+	}
+
+	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, exePayload) {
+		t.Fatalf("替换后的 ClipSync.exe 内容不符（err=%v，len=%d）", err, len(got))
+	}
+	if got, err := os.ReadFile(target + ".old"); err != nil || string(got) != "MZ-old-exe" {
+		t.Fatalf("旧版本未正确备份到 .old（err=%v，got=%q）", err, got)
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatal("替换完成后不应残留 .new 文件")
+	}
+}
+
+// TestVerifyWindowsZipRejects 验证非 ZIP、缺少 ClipSync.exe、子目录路径、目录项或非 MZ 内容一律被拒。
+func TestVerifyWindowsZipRejects(t *testing.T) {
+	dir := t.TempDir()
+
+	notZip := filepath.Join(dir, "html.zip")
+	if err := os.WriteFile(notZip, []byte("<html>404</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyWindowsZip(notZip); err == nil {
+		t.Error("非 ZIP 文件应被拒绝")
+	}
+
+	cases := map[string]map[string][]byte{
+		"缺少 ClipSync.exe": {"README.txt": []byte("hello")},
+		"嵌套子目录路径":         {"ClipSync/ClipSync.exe": []byte("MZpayload")},
+		"根目录目录项":          {"ClipSync.exe/": nil},
+		"内容不是 MZ 可执行格式":   {"ClipSync.exe": []byte("\x7fELFnot-windows")},
+		"内容过短不足 2 字节":     {"ClipSync.exe": []byte("M")},
+	}
+	for name, entries := range cases {
+		p := filepath.Join(dir, name+".zip")
+		writeTestZip(t, p, entries)
+		if err := verifyWindowsZip(p); err == nil {
+			t.Errorf("%s：应被拒绝", name)
+		}
+	}
+}
+
+// TestResolveLinuxTarget 验证 Linux AppImage 环境优先取 $APPIMAGE（而非只读 FUSE 挂载内的二进制），
+// 未设置 $APPIMAGE 时回退到 executablePath。
+func TestResolveLinuxTarget(t *testing.T) {
+	dir := t.TempDir()
+	realAppImage := filepath.Join(dir, "ClipSync-0.1.6-linux-amd64.AppImage")
+	if err := os.WriteFile(realAppImage, []byte("fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetInput := realAppImage
+	linkPath := filepath.Join(dir, "clipsync-link")
+	if err := os.Symlink(realAppImage, linkPath); err == nil {
+		targetInput = linkPath
+	}
+
+	fallbackCalled := false
+	fallback := func() (string, error) {
+		fallbackCalled = true
+		return "/usr/local/bin/ClipSync", nil
+	}
+
+	got, err := resolveLinuxTarget(targetInput, fallback)
+	if err != nil {
+		t.Fatalf("resolveLinuxTarget(APPIMAGE): %v", err)
+	}
+	wantReal, _ := filepath.EvalSymlinks(realAppImage)
+	if got != wantReal {
+		t.Fatalf("APPIMAGE 应解析到真实文件 %q，实际 %q", wantReal, got)
+	}
+	if fallbackCalled {
+		t.Fatal("设置了 APPIMAGE 时不应调用 fallback")
+	}
+
+	got, err = resolveLinuxTarget("   ", fallback)
+	if err != nil || got != "/usr/local/bin/ClipSync" || !fallbackCalled {
+		t.Fatalf("未设置 APPIMAGE 时应回退到 executablePath：got=%q err=%v called=%v", got, err, fallbackCalled)
 	}
 }
 
@@ -266,8 +492,8 @@ func TestParseCISample(t *testing.T) {
   "publishedAt": "2026-11-19T07:09:09Z",
   "assets": [
     {"platform":"macos-universal","name":"ClipSync-0.0.5-macos-universal.dmg","size":11088,"sha256":"66a917f2cdec9367d84093dccadfa327281573c2a8f1eeec2add79c57c754032"},
-    {"platform":"windows-amd64","name":"ClipSync-0.0.5-windows-amd64.exe","size":11088,"sha256":"66a917f2cdec9367d84093dccadfa327281573c2a8f1eeec2add79c57c754032"},
-    {"platform":"windows-arm64","name":"ClipSync-0.0.5-windows-arm64.exe","size":11088,"sha256":"66a917f2cdec9367d84093dccadfa327281573c2a8f1eeec2add79c57c754032"},
+    {"platform":"windows-amd64","name":"ClipSync-0.0.5-windows-amd64.zip","size":11088,"sha256":"66a917f2cdec9367d84093dccadfa327281573c2a8f1eeec2add79c57c754032"},
+    {"platform":"windows-arm64","name":"ClipSync-0.0.5-windows-arm64.zip","size":11088,"sha256":"66a917f2cdec9367d84093dccadfa327281573c2a8f1eeec2add79c57c754032"},
     {"platform":"linux-amd64","name":"ClipSync-0.0.5-linux-amd64.AppImage","size":11088,"sha256":"66a917f2cdec9367d84093dccadfa327281573c2a8f1eeec2add79c57c754032"},
     {"platform":"linux-arm64","name":"ClipSync-0.0.5-linux-arm64.AppImage","size":11088,"sha256":"66a917f2cdec9367d84093dccadfa327281573c2a8f1eeec2add79c57c754032"}
   ]
@@ -288,12 +514,26 @@ func TestParseCISample(t *testing.T) {
 // 平台文件头）一起被覆盖。
 func TestDownloadTo(t *testing.T) {
 	t.Setenv("CLIPSYNC_UPDATE_DIR", t.TempDir())
-	payload := append([]byte("\x7fELF"), bytes.Repeat([]byte("clipsync"), 4096)...)
-	asset := &Asset{
-		Platform: "linux-amd64",
-		Name:     "ClipSync-0.0.5-linux-amd64.AppImage",
-		Size:     int64(len(payload)),
-		SHA256:   hexSum(payload),
+	var payload []byte
+	var asset *Asset
+	if runtime.GOOS == "windows" {
+		payload = buildTestZipBytes(t, map[string][]byte{
+			"ClipSync.exe": append([]byte("MZ"), bytes.Repeat([]byte("clipsync"), 4096)...),
+		})
+		asset = &Asset{
+			Platform: "windows-amd64",
+			Name:     "ClipSync-0.0.5-windows-amd64.zip",
+			Size:     int64(len(payload)),
+			SHA256:   hexSum(payload),
+		}
+	} else {
+		payload = append([]byte("\x7fELF"), bytes.Repeat([]byte("clipsync"), 4096)...)
+		asset = &Asset{
+			Platform: "linux-amd64",
+			Name:     "ClipSync-0.0.5-linux-amd64.AppImage",
+			Size:     int64(len(payload)),
+			SHA256:   hexSum(payload),
+		}
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
@@ -366,4 +606,32 @@ func mustJSON(t *testing.T, v any) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func buildTestZipBytes(t *testing.T, entries map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, data := range entries {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(data) > 0 {
+			if _, err := w.Write(data); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func writeTestZip(t *testing.T, path string, entries map[string][]byte) {
+	t.Helper()
+	if err := os.WriteFile(path, buildTestZipBytes(t, entries), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
