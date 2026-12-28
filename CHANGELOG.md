@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-28
+
+### 变更
+
+- **Windows 发布产物改为 ZIP 压缩包（内含无版本号 `ClipSync.exe`）**：Windows Release 资产从裸 EXE（`ClipSync-<版本>-windows-<架构>.exe`）改为 `ClipSync-<版本>-windows-<架构>.zip`，内部固定打包为无版本号的 `ClipSync.exe`（与 macOS DMG 内的 `ClipSync.app` 对齐），彻底解决更新后文件名残留旧版本号的问题，同时显著减小下载体积；应用内更新器同步改为校验 ZIP 及内部 `ClipSync.exe` 的 `MZ` 头后直接解压至程序同目录并完成换名替换。注意：0.1.6 及更早版本内置的更新器仍按 `.exe` 校验清单，需手动下载新版 ZIP 解压覆盖一次，此后即可正常自更新。
+
+### 修复
+
+- **Windows 跨盘符（及 Linux 跨挂载点）应用内更新失败**：此前更新器下载到用户目录（如 `C:\Users\...\.clipsync\updates\`）后直接 `os.Rename` 到程序位置，当 ClipSync 放在非系统盘（如 `D:\APP\`）或不同挂载点时系统会拒绝跨设备移动（`The system cannot move the file to a different disk drive` / `EXDEV`）。现改为先将新版本暂存至程序同目录（`<程序>.new`）——Windows 解压 ZIP 直接落盘到目标同目录 `.new`，单文件换名路径在同盘仍零拷贝直接换名、跨盘符/跨挂载点自动退化为流式拷贝并 `Sync` 落盘，随后再执行同目录原子换名，失败时不触碰原程序；同时为 Windows 同目录换名补上杀软短暂占用的退避重试，并在启动清理时一并清理意外中断残留的 `.new` 文件。
+- **Linux AppImage 自更新定位错目标路径**：`install_linux.go` 此前直接调用 `os.Executable()`（在 AppImage 环境下指向只读 FUSE 挂载内的 `/tmp/.mount_.../usr/bin/ClipSync`），现改为与 `autostart_linux.go` 一致优先读取 `$APPIMAGE`（裸二进制运行时回退 `os.Executable()`），覆盖安装、重启与启动清理全路径。
+
 ## [0.1.6] - 2026-12-26
 
 ### 新增
